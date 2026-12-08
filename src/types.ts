@@ -23,4 +23,17 @@ export interface Lead {
   updatedAt: string;
 }
 
+export interface Customer {
+  id: string;
+  name: string;
+  company: string;
+  email: string;
+  phone: string;
+  source: string;
+  value: number;
+  dealCount: number;
+  createdAt: string;
+  updatedAt: string;
+}
+
 export type LeadInput = Omit<Lead, "id" | "createdAt" | "updatedAt">;

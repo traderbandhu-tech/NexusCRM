@@ -1,6 +1,7 @@
 import { useMemo, useState } from "react";
 import {
   ArrowRight,
+  ArrowUpDown,
   Bell,
   BriefcaseBusiness,
   Check,
@@ -9,6 +10,7 @@ import {
   Clock3,
   Command,
   ContactRound,
+  CalendarDays,
   FileChartColumnIncreasing,
   LayoutDashboard,
   ListFilter,
@@ -21,23 +23,28 @@ import {
   X,
 } from "lucide-react";
 import LeadModal from "./components/LeadModal";
+import CustomerDetails from "./components/CustomerDetails";
+import { deriveCustomers } from "./customers";
 import { loadLeads, saveLeads } from "./storage";
 import {
   leadStatuses,
+  type Customer,
   type Lead,
   type LeadInput,
   type LeadStatus,
 } from "./types";
 
-type Page = "Dashboard" | "Leads";
+type Page = "Dashboard" | "Leads" | "Customers";
 type StatusFilter = "All statuses" | LeadStatus;
+type CustomerSort = "newest" | "oldest" | "value-high" | "value-low" | "name-asc" | "name-desc";
+type CustomerDateFilter = "Any time" | "Past 30 days" | "Past 90 days";
 
 const initialState = loadLeads();
 
 const navigation = [
   { label: "Dashboard", icon: LayoutDashboard, implemented: true },
   { label: "Leads", icon: UsersRound, implemented: true },
-  { label: "Customers", icon: ContactRound, implemented: false },
+  { label: "Customers", icon: ContactRound, implemented: true },
   { label: "Sales Pipeline", icon: BriefcaseBusiness, implemented: false },
   { label: "Reports", icon: FileChartColumnIncreasing, implemented: false },
   { label: "Settings", icon: Settings, implemented: false },
@@ -86,6 +93,11 @@ function App() {
   const [page, setPage] = useState<Page>("Dashboard");
   const [search, setSearch] = useState("");
   const [statusFilter, setStatusFilter] = useState<StatusFilter>("All statuses");
+  const [customerSearch, setCustomerSearch] = useState("");
+  const [customerSource, setCustomerSource] = useState("All sources");
+  const [customerDateFilter, setCustomerDateFilter] = useState<CustomerDateFilter>("Any time");
+  const [customerSort, setCustomerSort] = useState<CustomerSort>("newest");
+  const [selectedCustomer, setSelectedCustomer] = useState<Customer | null>(null);
   const [modalLead, setModalLead] = useState<Lead | null | undefined>(undefined);
   const [menuOpen, setMenuOpen] = useState(false);
   const [toast, setToast] = useState("");
@@ -102,18 +114,51 @@ function App() {
       .sort((a, b) => b.createdAt.localeCompare(a.createdAt));
   }, [leads, search, statusFilter]);
 
+  const customers = useMemo(() => deriveCustomers(leads), [leads]);
+
+  const customerSources = useMemo(
+    () => [...new Set(customers.map((customer) => customer.source))].sort((a, b) => a.localeCompare(b)),
+    [customers],
+  );
+
+  const filteredCustomers = useMemo(() => {
+    const query = customerSearch.trim().toLocaleLowerCase();
+    const cutoff = customerDateFilter === "Any time"
+      ? null
+      : Date.now() - (customerDateFilter === "Past 30 days" ? 30 : 90) * 24 * 60 * 60 * 1000;
+
+    return customers
+      .filter((customer) =>
+        !query ||
+        [customer.name, customer.company, customer.email, customer.phone]
+          .some((value) => value.toLocaleLowerCase().includes(query)),
+      )
+      .filter((customer) => customerSource === "All sources" || customer.source === customerSource)
+      .filter((customer) => cutoff === null || new Date(customer.createdAt).getTime() >= cutoff)
+      .sort((a, b) => {
+        switch (customerSort) {
+          case "oldest": return a.createdAt.localeCompare(b.createdAt);
+          case "value-high": return b.value - a.value;
+          case "value-low": return a.value - b.value;
+          case "name-asc": return a.name.localeCompare(b.name);
+          case "name-desc": return b.name.localeCompare(a.name);
+          case "newest":
+          default: return b.createdAt.localeCompare(a.createdAt);
+        }
+      });
+  }, [customers, customerDateFilter, customerSearch, customerSort, customerSource]);
+
   const metrics = useMemo(() => {
-    const wonLeads = leads.filter((lead) => lead.status === "Won");
     const activeLeads = leads.filter((lead) =>
       ["Qualified", "Proposal", "Negotiation"].includes(lead.status),
     );
     return {
-      customers: wonLeads.length,
+      customers: customers.length,
       activeDeals: activeLeads.length,
-      salesValue: wonLeads.reduce((total, lead) => total + lead.value, 0),
+      salesValue: customers.reduce((total, customer) => total + customer.value, 0),
       activeValue: activeLeads.reduce((total, lead) => total + lead.value, 0),
     };
-  }, [leads]);
+  }, [customers, leads]);
 
   const recentLeads = useMemo(
     () => [...leads].sort((a, b) => b.createdAt.localeCompare(a.createdAt)).slice(0, 5),
@@ -184,7 +229,7 @@ function App() {
   }
 
   function openPage(label: string) {
-    if (label === "Dashboard" || label === "Leads") {
+    if (label === "Dashboard" || label === "Leads" || label === "Customers") {
       setPage(label);
       setMenuOpen(false);
     }
@@ -287,7 +332,7 @@ function App() {
               recentLeads={recentLeads}
               statusCounts={statusCounts}
             />
-          ) : (
+          ) : page === "Leads" ? (
             <LeadsPage
               filteredLeads={filteredLeads}
               leadsCount={leads.length}
@@ -299,12 +344,36 @@ function App() {
               setStatusFilter={setStatusFilter}
               statusFilter={statusFilter}
             />
+          ) : (
+            <CustomersPage
+              customers={filteredCustomers}
+              customerCount={customers.length}
+              dateFilter={customerDateFilter}
+              onOpenCustomer={setSelectedCustomer}
+              search={customerSearch}
+              setDateFilter={setCustomerDateFilter}
+              setSearch={setCustomerSearch}
+              setSort={setCustomerSort}
+              setSource={setCustomerSource}
+              sort={customerSort}
+              source={customerSource}
+              sources={customerSources}
+              totalWonValue={metrics.salesValue}
+            />
           )}
         </div>
       </main>
 
       {modalLead !== undefined && (
         <LeadModal lead={modalLead} onClose={() => setModalLead(undefined)} onSave={saveLead} />
+      )}
+      {selectedCustomer && (
+        <CustomerDetails
+          customer={selectedCustomer}
+          formatCurrency={formatCurrency}
+          formatDate={formatDate}
+          onClose={() => setSelectedCustomer(null)}
+        />
       )}
       {toast && (
         <div className="toast-message" role="status"><span className="toast-check"><Check size={15} /></span>{toast}</div>
@@ -564,6 +633,185 @@ function LeadsPage({
         <div className="table-footer">
           <span>Showing <strong>{filteredLeads.length}</strong> of <strong>{leadsCount}</strong> leads</span>
           <span className="table-footer-note"><span className="live-dot" /> Changes are saved automatically</span>
+        </div>
+      </section>
+    </>
+  );
+}
+
+interface CustomersPageProps {
+  customers: Customer[];
+  customerCount: number;
+  totalWonValue: number;
+  search: string;
+  source: string;
+  sources: string[];
+  dateFilter: CustomerDateFilter;
+  sort: CustomerSort;
+  setSearch: (value: string) => void;
+  setSource: (value: string) => void;
+  setDateFilter: (value: CustomerDateFilter) => void;
+  setSort: (value: CustomerSort) => void;
+  onOpenCustomer: (customer: Customer) => void;
+}
+
+function CustomersPage({
+  customers,
+  customerCount,
+  totalWonValue,
+  search,
+  source,
+  sources,
+  dateFilter,
+  sort,
+  setSearch,
+  setSource,
+  setDateFilter,
+  setSort,
+  onOpenCustomer,
+}: CustomersPageProps) {
+  const hasFilters = search.trim() !== "" || source !== "All sources" || dateFilter !== "Any time";
+
+  return (
+    <>
+      <section className="page-heading customers-page-heading">
+        <div>
+          <p className="eyebrow">YOUR CUSTOMER DIRECTORY</p>
+          <h1>Customers</h1>
+          <p className="page-subtitle">A clear view of every customer won through your sales pipeline.</p>
+        </div>
+        <div className="customer-summary-value">
+          <span>Total won value</span>
+          <strong>{formatCurrency(totalWonValue, true)}</strong>
+        </div>
+      </section>
+
+      <section aria-label="Customer directory" className="panel customers-panel">
+        <div className="customer-toolbar">
+          <div className="leads-count">
+            <strong>{customerCount}</strong> {customerCount === 1 ? "customer" : "customers"}
+            <span className="customer-derived-note"> · Derived from won leads</span>
+          </div>
+          <div className="customer-tools">
+            <label className="search-field customer-search-field">
+              <Search size={16} />
+              <input
+                aria-label="Search customers"
+                onChange={(event) => setSearch(event.target.value)}
+                placeholder="Search customers..."
+                type="search"
+                value={search}
+              />
+              {search && (
+                <button aria-label="Clear customer search" className="clear-search" onClick={() => setSearch("")} type="button">
+                  <X size={14} />
+                </button>
+              )}
+            </label>
+            <label className="filter-field customer-filter-field">
+              <ListFilter aria-hidden="true" size={15} />
+              <select aria-label="Filter customers by source" onChange={(event) => setSource(event.target.value)} value={source}>
+                <option>All sources</option>
+                {sources.map((item) => <option key={item}>{item}</option>)}
+              </select>
+            </label>
+            <label className="filter-field customer-filter-field">
+              <CalendarDays aria-hidden="true" size={15} />
+              <select
+                aria-label="Filter customers by lead date"
+                onChange={(event) => setDateFilter(event.target.value as CustomerDateFilter)}
+                value={dateFilter}
+              >
+                <option>Any time</option>
+                <option>Past 30 days</option>
+                <option>Past 90 days</option>
+              </select>
+            </label>
+            <label className="filter-field customer-sort-field">
+              <ArrowUpDown aria-hidden="true" size={15} />
+              <select
+                aria-label="Sort customers"
+                onChange={(event) => setSort(event.target.value as CustomerSort)}
+                value={sort}
+              >
+                <option value="newest">Newest leads</option>
+                <option value="oldest">Oldest leads</option>
+                <option value="value-high">Value: high to low</option>
+                <option value="value-low">Value: low to high</option>
+                <option value="name-asc">Name: A to Z</option>
+                <option value="name-desc">Name: Z to A</option>
+              </select>
+            </label>
+          </div>
+        </div>
+
+        {customers.length ? (
+          <div className="table-scroll">
+            <table className="data-table customers-table">
+              <thead>
+                <tr>
+                  <th>CUSTOMER</th>
+                  <th>COMPANY</th>
+                  <th>PHONE</th>
+                  <th>SOURCE</th>
+                  <th>WON DEAL VALUE</th>
+                  <th>LEAD CREATED</th>
+                  <th>LAST UPDATED</th>
+                  <th><span className="sr-only">Details</span></th>
+                </tr>
+              </thead>
+              <tbody>
+                {customers.map((customer) => (
+                  <tr key={customer.id}>
+                    <td>
+                      <div className="contact-cell">
+                        <span className={`contact-avatar avatar-${customer.id.charCodeAt(customer.id.length - 1) % 5}`}>
+                          {initials(customer.name)}
+                        </span>
+                        <span className="contact-info">
+                          <strong>{customer.name}</strong>
+                          <small>{customer.email}</small>
+                        </span>
+                      </div>
+                    </td>
+                    <td><span className="company-name">{customer.company}</span></td>
+                    <td><span className="phone-number">{customer.phone}</span></td>
+                    <td><span className="source-label">{customer.source}</span></td>
+                    <td>
+                      <span className="deal-value">{formatCurrency(customer.value)}</span>
+                      {customer.dealCount > 1 && <small className="customer-deal-count">{customer.dealCount} won deals</small>}
+                    </td>
+                    <td><span className="date-value">{formatDate(customer.createdAt)}</span></td>
+                    <td><span className="date-value">{formatDate(customer.updatedAt)}</span></td>
+                    <td>
+                      <button
+                        aria-label={`View details for ${customer.name}`}
+                        className="row-action customer-details-button"
+                        onClick={() => onOpenCustomer(customer)}
+                        type="button"
+                      >
+                        Details
+                      </button>
+                    </td>
+                  </tr>
+                ))}
+              </tbody>
+            </table>
+          </div>
+        ) : (
+          <EmptyState
+            title={customerCount === 0 ? "No customers yet" : "No customers match these filters"}
+            message={customerCount === 0
+              ? "When a lead is marked Won, it will appear here automatically."
+              : hasFilters
+                ? "Try changing your search or filters."
+                : "There are no won leads to show."}
+          />
+        )}
+
+        <div className="table-footer">
+          <span>Showing <strong>{customers.length}</strong> of <strong>{customerCount}</strong> customers</span>
+          <span className="table-footer-note"><span className="live-dot" /> Synced from leads automatically</span>
         </div>
       </section>
     </>
