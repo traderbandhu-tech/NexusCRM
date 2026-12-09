@@ -24,6 +24,7 @@ import {
 } from "lucide-react";
 import LeadModal from "./components/LeadModal";
 import CustomerDetails from "./components/CustomerDetails";
+import SalesPipelinePage from "./components/SalesPipelinePage";
 import { deriveCustomers } from "./customers";
 import { loadLeads, saveLeads } from "./storage";
 import {
@@ -34,7 +35,7 @@ import {
   type LeadStatus,
 } from "./types";
 
-type Page = "Dashboard" | "Leads" | "Customers";
+type Page = "Dashboard" | "Leads" | "Customers" | "Sales Pipeline";
 type StatusFilter = "All statuses" | LeadStatus;
 type CustomerSort = "newest" | "oldest" | "value-high" | "value-low" | "name-asc" | "name-desc";
 type CustomerDateFilter = "Any time" | "Past 30 days" | "Past 90 days";
@@ -45,7 +46,7 @@ const navigation = [
   { label: "Dashboard", icon: LayoutDashboard, implemented: true },
   { label: "Leads", icon: UsersRound, implemented: true },
   { label: "Customers", icon: ContactRound, implemented: true },
-  { label: "Sales Pipeline", icon: BriefcaseBusiness, implemented: false },
+  { label: "Sales Pipeline", icon: BriefcaseBusiness, implemented: true },
   { label: "Reports", icon: FileChartColumnIncreasing, implemented: false },
   { label: "Settings", icon: Settings, implemented: false },
 ] as const;
@@ -99,6 +100,7 @@ function App() {
   const [customerSort, setCustomerSort] = useState<CustomerSort>("newest");
   const [selectedCustomer, setSelectedCustomer] = useState<Customer | null>(null);
   const [modalLead, setModalLead] = useState<Lead | null | undefined>(undefined);
+  const [modalInitialStatus, setModalInitialStatus] = useState<LeadStatus>("New");
   const [menuOpen, setMenuOpen] = useState(false);
   const [toast, setToast] = useState("");
 
@@ -228,8 +230,25 @@ function App() {
     commitLeads(leads.filter((item) => item.id !== lead.id), "Lead deleted successfully");
   }
 
+  function moveLeadToStage(leadId: string, stage: LeadStatus) {
+    if (!leadStatuses.includes(stage)) return;
+    const currentLead = leads.find((lead) => lead.id === leadId);
+    if (!currentLead || currentLead.status === stage) return;
+
+    const updatedAt = new Date().toISOString();
+    commitLeads(
+      leads.map((lead) => lead.id === leadId ? { ...lead, status: stage, updatedAt } : lead),
+      `${currentLead.name} moved to ${stage}`,
+    );
+  }
+
+  function addLeadAtStage(stage: LeadStatus = "New") {
+    setModalInitialStatus(stage);
+    setModalLead(null);
+  }
+
   function openPage(label: string) {
-    if (label === "Dashboard" || label === "Leads" || label === "Customers") {
+    if (label === "Dashboard" || label === "Leads" || label === "Customers" || label === "Sales Pipeline") {
       setPage(label);
       setMenuOpen(false);
     }
@@ -327,7 +346,7 @@ function App() {
               leads={leads}
               maxStatusCount={maxStatusCount}
               metrics={metrics}
-              onAddLead={() => setModalLead(null)}
+              onAddLead={() => addLeadAtStage()}
               onViewLeads={() => setPage("Leads")}
               recentLeads={recentLeads}
               statusCounts={statusCounts}
@@ -336,7 +355,7 @@ function App() {
             <LeadsPage
               filteredLeads={filteredLeads}
               leadsCount={leads.length}
-              onAddLead={() => setModalLead(null)}
+              onAddLead={() => addLeadAtStage()}
               onDeleteLead={deleteLead}
               onEditLead={(lead) => setModalLead(lead)}
               search={search}
@@ -344,7 +363,7 @@ function App() {
               setStatusFilter={setStatusFilter}
               statusFilter={statusFilter}
             />
-          ) : (
+          ) : page === "Customers" ? (
             <CustomersPage
               customers={filteredCustomers}
               customerCount={customers.length}
@@ -360,12 +379,26 @@ function App() {
               sources={customerSources}
               totalWonValue={metrics.salesValue}
             />
+          ) : (
+            <SalesPipelinePage
+              formatCurrency={formatCurrency}
+              formatDate={formatDate}
+              leads={leads}
+              onAddLead={addLeadAtStage}
+              onEditLead={(lead) => setModalLead(lead)}
+              onMoveLead={moveLeadToStage}
+            />
           )}
         </div>
       </main>
 
       {modalLead !== undefined && (
-        <LeadModal lead={modalLead} onClose={() => setModalLead(undefined)} onSave={saveLead} />
+        <LeadModal
+          initialStatus={modalInitialStatus}
+          lead={modalLead}
+          onClose={() => setModalLead(undefined)}
+          onSave={saveLead}
+        />
       )}
       {selectedCustomer && (
         <CustomerDetails

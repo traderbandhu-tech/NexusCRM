@@ -4,6 +4,7 @@ import { leadStatuses, type Lead, type LeadInput, type LeadStatus } from "../typ
 
 interface LeadModalProps {
   lead: Lead | null;
+  initialStatus?: LeadStatus;
   onClose: () => void;
   onSave: (input: LeadInput) => boolean;
 }
@@ -18,8 +19,10 @@ const emptyLead: LeadInput = {
   value: 0,
 };
 
-export default function LeadModal({ lead, onClose, onSave }: LeadModalProps) {
-  const [form, setForm] = useState<LeadInput>(lead ? { ...lead } : emptyLead);
+export default function LeadModal({ lead, initialStatus = "New", onClose, onSave }: LeadModalProps) {
+  const [form, setForm] = useState<LeadInput>(
+    lead ? { ...lead } : { ...emptyLead, status: initialStatus },
+  );
   const [saveError, setSaveError] = useState<string | null>(null);
 
   useEffect(() => {
