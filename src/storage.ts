@@ -1,7 +1,8 @@
-import type { Lead, PipelineActivity } from "./types";
+import type { Lead, PipelineActivity, Reminder } from "./types";
 
 const STORAGE_KEY = "nexuscrm.leads.v1";
 const ACTIVITY_STORAGE_KEY = "nexuscrm.pipeline-activity.v1";
+const REMINDER_STORAGE_KEY = "nexuscrm.reminders.v1";
 
 export const sampleLeads: Lead[] = [
   {
@@ -186,4 +187,61 @@ export function restorePipelineActivityStorageValue(value: string | null): void 
 
 export function getPipelineActivityStorageValue(): string | null {
   return localStorage.getItem(ACTIVITY_STORAGE_KEY);
+}
+
+function isReminder(value: unknown): value is Reminder {
+  if (typeof value !== "object" || value === null) return false;
+  const reminder = value as Record<string, unknown>;
+  return (
+    typeof reminder.id === "string" &&
+    typeof reminder.leadId === "string" &&
+    typeof reminder.title === "string" &&
+    reminder.title.trim().length > 0 &&
+    typeof reminder.scheduledAt === "string" &&
+    Number.isFinite(Date.parse(reminder.scheduledAt)) &&
+    (reminder.notes === undefined || typeof reminder.notes === "string") &&
+    typeof reminder.completed === "boolean" &&
+    typeof reminder.createdAt === "string" &&
+    Number.isFinite(Date.parse(reminder.createdAt)) &&
+    typeof reminder.updatedAt === "string" &&
+    Number.isFinite(Date.parse(reminder.updatedAt))
+  );
+}
+
+export function loadReminders(): { reminders: Reminder[]; error: string | null } {
+  try {
+    const saved = localStorage.getItem(REMINDER_STORAGE_KEY);
+    if (saved === null) return { reminders: [], error: null };
+    const parsed: unknown = JSON.parse(saved);
+    if (!Array.isArray(parsed) || !parsed.every(isReminder)) {
+      return {
+        reminders: [],
+        error: "Saved follow-up data could not be read. New reminders can still be created.",
+      };
+    }
+    const uniqueReminders = [...new Map(parsed.map((reminder) => [reminder.id, reminder])).values()];
+    return { reminders: uniqueReminders, error: null };
+  } catch {
+    return {
+      reminders: [],
+      error: "Saved follow-up data could not be read. New reminders can still be created.",
+    };
+  }
+}
+
+export function saveReminders(reminders: Reminder[]): void {
+  const uniqueReminders = [...new Map(reminders.map((reminder) => [reminder.id, reminder])).values()];
+  localStorage.setItem(REMINDER_STORAGE_KEY, JSON.stringify(uniqueReminders));
+}
+
+export function getReminderStorageValue(): string | null {
+  return localStorage.getItem(REMINDER_STORAGE_KEY);
+}
+
+export function restoreReminderStorageValue(value: string | null): void {
+  if (value === null) {
+    localStorage.removeItem(REMINDER_STORAGE_KEY);
+  } else {
+    localStorage.setItem(REMINDER_STORAGE_KEY, value);
+  }
 }

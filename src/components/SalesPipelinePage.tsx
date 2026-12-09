@@ -2,26 +2,35 @@ import { useMemo, useState, type DragEvent } from "react";
 import {
   Building2,
   CalendarDays,
+  CalendarClock,
+  Check,
   CircleDollarSign,
   Clock3,
   KanbanSquare,
   List,
   Mail,
   Phone,
+  Pencil,
   Plus,
   Search,
   RotateCcw,
+  Trash2,
   X,
 } from "lucide-react";
 import { calculateSalesAnalytics, effectiveProbability, stageProbabilityDefaults } from "../salesIntelligence";
+import { classifyReminder, formatReminderDateTime } from "../reminderLogic";
+import FollowUpsView from "./FollowUpsView";
+import ReminderModal from "./ReminderModal";
 import {
   leadStatuses,
   type Lead,
   type LeadStatus,
   type PipelineActivity,
+  type Reminder,
+  type ReminderInput,
 } from "../types";
 
-type PipelineView = "board" | "list" | "insights";
+type PipelineView = "board" | "list" | "insights" | "follow-ups";
 type StageFilter = "All stages" | LeadStatus;
 
 interface SalesPipelinePageProps {
@@ -30,6 +39,11 @@ interface SalesPipelinePageProps {
   onEditLead: (lead: Lead) => void;
   onMoveLead: (leadId: string, stage: LeadStatus) => void;
   onSetProbability: (leadId: string, probability: number | undefined) => void;
+  reminders: Reminder[];
+  currentTime: number;
+  onSaveReminder: (input: ReminderInput, reminder?: Reminder) => boolean;
+  onToggleReminder: (reminder: Reminder) => void;
+  onDeleteReminder: (reminder: Reminder) => void;
   activity: PipelineActivity[];
   formatCurrency: (value: number) => string;
   formatDate: (value: string) => string;
@@ -54,12 +68,15 @@ const stageClass: Record<LeadStatus, string> = {
 
 function loadViewPreference(): ViewPreference {
   try {
+    const savedView = localStorage.getItem(VIEW_STORAGE_KEY);
     return {
-      view: localStorage.getItem(VIEW_STORAGE_KEY) === "list"
+      view: savedView === "list"
         ? "list"
-        : localStorage.getItem(VIEW_STORAGE_KEY) === "insights"
+        : savedView === "insights"
           ? "insights"
-          : "board",
+          : savedView === "follow-ups"
+            ? "follow-ups"
+            : "board",
       error: null,
     };
   } catch {
@@ -82,6 +99,11 @@ export default function SalesPipelinePage({
   onEditLead,
   onMoveLead,
   onSetProbability,
+  reminders,
+  currentTime,
+  onSaveReminder,
+  onToggleReminder,
+  onDeleteReminder,
   activity,
   formatCurrency,
   formatDate,
@@ -96,6 +118,7 @@ export default function SalesPipelinePage({
   const [createdBefore, setCreatedBefore] = useState("");
   const [selectedLeadId, setSelectedLeadId] = useState<string | null>(null);
   const [draggingLeadId, setDraggingLeadId] = useState<string | null>(null);
+  const [reminderDialog, setReminderDialog] = useState<{ reminder?: Reminder; leadId?: string } | null>(null);
 
   const sources = useMemo(
     () => [...new Set(leads.map((lead) => lead.source))].sort((a, b) => a.localeCompare(b)),
@@ -148,6 +171,15 @@ export default function SalesPipelinePage({
   ]);
 
   const selectedLead = leads.find((lead) => lead.id === selectedLeadId) ?? null;
+  const remindersByLead = useMemo(() => {
+    const grouped = new Map<string, Reminder[]>();
+    for (const reminder of reminders) {
+      const current = grouped.get(reminder.leadId) ?? [];
+      current.push(reminder);
+      grouped.set(reminder.leadId, current);
+    }
+    return grouped;
+  }, [reminders]);
   const stageSummaries = leadStatuses.map((stage) => {
     const stageLeads = filteredLeads.filter((lead) => lead.status === stage);
     return {
@@ -238,6 +270,14 @@ export default function SalesPipelinePage({
             >
               <CircleDollarSign size={15} /> Insights
             </button>
+            <button
+              aria-pressed={viewPreference.view === "follow-ups"}
+              className={viewPreference.view === "follow-ups" ? "pipeline-view-active" : ""}
+              onClick={() => changeView("follow-ups")}
+              type="button"
+            >
+              <CalendarClock size={15} /> Follow-ups
+            </button>
           </div>
           <button className="button button-primary heading-button" onClick={() => onAddLead("New")} type="button">
             <Plus size={16} /> Add opportunity
@@ -247,6 +287,7 @@ export default function SalesPipelinePage({
 
       {viewPreference.error && <div className="pipeline-alert" role="alert">{viewPreference.error}</div>}
 
+      {viewPreference.view !== "follow-ups" && (
       <section aria-label="Search and filter opportunities" className="pipeline-filters panel">
         <div className="pipeline-filter-row">
           <label className="search-field pipeline-search">
@@ -343,8 +384,19 @@ export default function SalesPipelinePage({
           <span className={filtersActive ? "pipeline-filtered-label" : ""}>{activeStageLabel} · values in INR</span>
         </div>
       </section>
+      )}
 
-      {viewPreference.view === "insights" ? (
+      {viewPreference.view === "follow-ups" ? (
+        <FollowUpsView
+          leads={leads}
+          now={currentTime}
+          onCreate={() => setReminderDialog({})}
+          onDelete={onDeleteReminder}
+          onEdit={(reminder) => setReminderDialog({ reminder })}
+          onToggleComplete={onToggleReminder}
+          reminders={reminders}
+        />
+      ) : viewPreference.view === "insights" ? (
         <PipelineInsights
           activity={visibleActivity}
           analytics={analytics}
@@ -398,6 +450,8 @@ export default function SalesPipelinePage({
                       formatDate={formatDate}
                       key={lead.id}
                       lead={lead}
+                      now={currentTime}
+                      reminders={remindersByLead.get(lead.id) ?? []}
                       onDragEnd={() => setDraggingLeadId(null)}
                       onDragStart={(event) => {
                         event.dataTransfer.effectAllowed = "move";
@@ -466,13 +520,33 @@ export default function SalesPipelinePage({
           formatCurrency={formatCurrency}
           formatDate={formatDate}
           lead={selectedLead}
+          now={currentTime}
+          reminders={remindersByLead.get(selectedLead.id) ?? []}
           onClose={() => setSelectedLeadId(null)}
+          onCreateReminder={(leadId) => setReminderDialog({ leadId })}
+          onDeleteReminder={onDeleteReminder}
           onEdit={() => {
             setSelectedLeadId(null);
             onEditLead(selectedLead);
           }}
+          onEditReminder={(reminder) => setReminderDialog({ reminder })}
           onMove={handleStageChange}
           onSetProbability={onSetProbability}
+          onToggleReminder={onToggleReminder}
+        />
+      )}
+      {reminderDialog && (
+        <ReminderModal
+          key={reminderDialog.reminder?.id ?? `new-${reminderDialog.leadId ?? "any"}`}
+          initialLeadId={reminderDialog.leadId}
+          leads={leads}
+          onClose={() => setReminderDialog(null)}
+          onSave={(input, reminder) => {
+            const saved = onSaveReminder(input, reminder);
+            if (saved) setReminderDialog(null);
+            return saved;
+          }}
+          reminder={reminderDialog.reminder}
         />
       )}
     </>
@@ -481,6 +555,8 @@ export default function SalesPipelinePage({
 
 interface OpportunityCardProps {
   lead: Lead;
+  reminders: Reminder[];
+  now: number;
   dragging: boolean;
   formatCurrency: (value: number) => string;
   formatDate: (value: string) => string;
@@ -493,6 +569,8 @@ interface OpportunityCardProps {
 
 function OpportunityCard({
   lead,
+  reminders,
+  now,
   dragging,
   formatCurrency,
   formatDate,
@@ -502,6 +580,10 @@ function OpportunityCard({
   onOpen,
   onEdit,
 }: OpportunityCardProps) {
+  const pendingReminders = reminders.filter((reminder) => !reminder.completed);
+  const overdueReminders = pendingReminders.filter(
+    (reminder) => classifyReminder(reminder, now) === "Overdue",
+  );
   return (
     <article
       className={`opportunity-card${dragging ? " opportunity-card-dragging" : ""}`}
@@ -515,6 +597,13 @@ function OpportunityCard({
       </div>
       <span className="opportunity-company"><Building2 size={13} /> {lead.company}</span>
       <strong className="opportunity-value">{formatCurrency(lead.value)}</strong>
+      {pendingReminders.length > 0 && (
+        <span className={`opportunity-reminder-indicator${overdueReminders.length ? " has-overdue-reminder" : ""}`}>
+          <CalendarClock size={13} />
+          {pendingReminders.length} pending follow-up{pendingReminders.length === 1 ? "" : "s"}
+          {overdueReminders.length > 0 && ` · ${overdueReminders.length} overdue`}
+        </span>
+      )}
       <div className="opportunity-card-meta">
         <span className="opportunity-source">{lead.source}</span>
         <span><Clock3 size={12} /> {formatDate(lead.updatedAt)}</span>
@@ -592,22 +681,34 @@ function PipelineList({ leads, formatCurrency, formatDate, onMove, onOpen, onEdi
 
 interface OpportunityDetailsProps {
   lead: Lead;
+  reminders: Reminder[];
+  now: number;
   activity: PipelineActivity[];
   formatCurrency: (value: number) => string;
   formatDate: (value: string) => string;
   onClose: () => void;
   onEdit: () => void;
+  onCreateReminder: (leadId: string) => void;
+  onEditReminder: (reminder: Reminder) => void;
+  onToggleReminder: (reminder: Reminder) => void;
+  onDeleteReminder: (reminder: Reminder) => void;
   onMove: (leadId: string, stage: string) => void;
   onSetProbability: (leadId: string, probability: number | undefined) => void;
 }
 
 function OpportunityDetails({
   lead,
+  reminders,
+  now,
   activity,
   formatCurrency,
   formatDate,
   onClose,
   onEdit,
+  onCreateReminder,
+  onEditReminder,
+  onToggleReminder,
+  onDeleteReminder,
   onMove,
   onSetProbability,
 }: OpportunityDetailsProps) {
@@ -694,6 +795,52 @@ function OpportunityDetails({
           <h3>Dates</h3>
           <div><CalendarDays size={15} /><span>Created {formatDate(lead.createdAt)}</span></div>
           <div><Clock3 size={15} /><span>Updated {formatDate(lead.updatedAt)}</span></div>
+        </section>
+
+        <section className="pipeline-detail-section opportunity-reminders" aria-label="Opportunity follow-up reminders">
+          <div className="opportunity-reminders-heading">
+            <h3>Follow-ups <span>{reminders.filter((reminder) => !reminder.completed).length} pending</span></h3>
+            <button className="text-button" onClick={() => onCreateReminder(lead.id)} type="button">
+              <CalendarClock size={13} /> Add follow-up
+            </button>
+          </div>
+          {reminders.length ? (
+            <ul>
+              {[...reminders]
+                .sort((a, b) => a.scheduledAt.localeCompare(b.scheduledAt))
+                .map((reminder) => {
+                  const status = classifyReminder(reminder, now);
+                  return (
+                    <li key={reminder.id}>
+                      <div className="opportunity-reminder-copy">
+                        <strong>{reminder.title}</strong>
+                        <span className={`reminder-status-badge reminder-status-${status.toLowerCase().replace(" ", "-")}`}>{status}</span>
+                        <time dateTime={reminder.scheduledAt}>{formatReminderDateTime(reminder.scheduledAt)}</time>
+                        {reminder.notes && <small>{reminder.notes}</small>}
+                      </div>
+                      <div className="opportunity-reminder-actions">
+                        <button
+                          aria-label={reminder.completed ? `Reopen ${reminder.title}` : `Complete ${reminder.title}`}
+                          className="row-action"
+                          onClick={() => onToggleReminder(reminder)}
+                          type="button"
+                        >
+                          {reminder.completed ? <RotateCcw size={14} /> : <Check size={14} />}
+                        </button>
+                        <button aria-label={`Edit ${reminder.title}`} className="row-action" onClick={() => onEditReminder(reminder)} type="button">
+                          <span className="sr-only">Edit</span><Pencil size={14} />
+                        </button>
+                        <button aria-label={`Delete ${reminder.title}`} className="row-action followup-delete-action" onClick={() => onDeleteReminder(reminder)} type="button">
+                          <Trash2 size={14} />
+                        </button>
+                      </div>
+                    </li>
+                  );
+                })}
+            </ul>
+          ) : (
+            <p className="opportunity-reminders-empty">No follow-ups linked to this opportunity.</p>
+          )}
         </section>
 
         {lead.status === "Lost" && (

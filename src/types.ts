@@ -45,7 +45,12 @@ export type PipelineActivityType =
   | "value_changed"
   | "probability_changed"
   | "lost_reason_recorded"
-  | "deleted";
+  | "deleted"
+  | "reminder_created"
+  | "reminder_edited"
+  | "reminder_completed"
+  | "reminder_reopened"
+  | "reminder_deleted";
 
 export interface PipelineActivity {
   id: string;
@@ -58,6 +63,20 @@ export interface PipelineActivity {
 }
 
 export type PipelineActivityInput = Omit<PipelineActivity, "id" | "timestamp">;
+
+export interface Reminder {
+  id: string;
+  leadId: string;
+  title: string;
+  scheduledAt: string;
+  notes?: string;
+  completed: boolean;
+  createdAt: string;
+  updatedAt: string;
+}
+
+export type ReminderInput = Pick<Reminder, "leadId" | "title" | "scheduledAt" | "notes">;
+export type ReminderStatus = "Overdue" | "Due today" | "Upcoming" | "Completed";
 
 export interface Customer {
   id: string;

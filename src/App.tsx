@@ -1,4 +1,4 @@
-import { useMemo, useState } from "react";
+import { useEffect, useMemo, useState } from "react";
 import {
   ArrowRight,
   ArrowUpDown,
@@ -29,12 +29,17 @@ import SalesPipelinePage from "./components/SalesPipelinePage";
 import { deriveCustomers } from "./customers";
 import {
   getPipelineActivityStorageValue,
+  getReminderStorageValue,
   loadLeads,
   loadPipelineActivity,
+  loadReminders,
   restorePipelineActivityStorageValue,
+  restoreReminderStorageValue,
   saveLeads,
   savePipelineActivity,
+  saveReminders,
 } from "./storage";
+import { formatReminderDateTime } from "./reminderLogic";
 import { effectiveProbability } from "./salesIntelligence";
 import {
   leadStatuses,
@@ -45,6 +50,8 @@ import {
   type LostDealReason,
   type PipelineActivity,
   type PipelineActivityInput,
+  type Reminder,
+  type ReminderInput,
 } from "./types";
 
 type Page = "Dashboard" | "Leads" | "Customers" | "Sales Pipeline";
@@ -54,6 +61,7 @@ type CustomerDateFilter = "Any time" | "Past 30 days" | "Past 90 days";
 
 const initialState = loadLeads();
 const initialActivityState = loadPipelineActivity();
+const initialReminderState = loadReminders();
 
 const navigation = [
   { label: "Dashboard", icon: LayoutDashboard, implemented: true },
@@ -104,8 +112,10 @@ function initials(name: string): string {
 function App() {
   const [leads, setLeads] = useState<Lead[]>(initialState.leads);
   const [activity, setActivity] = useState<PipelineActivity[]>(initialActivityState.events);
+  const [reminders, setReminders] = useState<Reminder[]>(initialReminderState.reminders);
+  const [currentTime, setCurrentTime] = useState(Date.now());
   const [storageError, setStorageError] = useState(
-    initialState.error ?? initialActivityState.error,
+    initialState.error ?? initialActivityState.error ?? initialReminderState.error,
   );
   const [page, setPage] = useState<Page>("Dashboard");
   const [search, setSearch] = useState("");
@@ -120,6 +130,18 @@ function App() {
   const [menuOpen, setMenuOpen] = useState(false);
   const [toast, setToast] = useState("");
   const [pendingLostLeadId, setPendingLostLeadId] = useState<string | null>(null);
+
+  useEffect(() => {
+    const refreshTime = () => setCurrentTime(Date.now());
+    const timer = window.setInterval(refreshTime, 30_000);
+    window.addEventListener("focus", refreshTime);
+    document.addEventListener("visibilitychange", refreshTime);
+    return () => {
+      window.clearInterval(timer);
+      window.removeEventListener("focus", refreshTime);
+      document.removeEventListener("visibilitychange", refreshTime);
+    };
+  }, []);
 
   const filteredLeads = useMemo(() => {
     const query = search.trim().toLowerCase();
@@ -207,8 +229,9 @@ function App() {
   );
   const maxStatusCount = Math.max(1, ...statusCounts.map((item) => item.count));
 
-  function commitLeads(
-    nextLeads: Lead[],
+  function commitChanges(
+    nextLeads: Lead[] | null,
+    nextReminders: Reminder[] | null,
     activityInputs: PipelineActivityInput[],
     message: string,
   ): boolean {
@@ -219,11 +242,17 @@ function App() {
       timestamp,
     }));
     let previousActivityStorage: string | null = null;
+    let previousReminderStorage: string | null = null;
     try {
       previousActivityStorage = getPipelineActivityStorageValue();
+      if (nextReminders !== null) previousReminderStorage = getReminderStorageValue();
+      if (nextReminders !== null) saveReminders(nextReminders);
       savePipelineActivity([...activity, ...newEvents]);
-      saveLeads(nextLeads);
-      setLeads(nextLeads);
+      if (nextLeads !== null) {
+        saveLeads(nextLeads);
+        setLeads(nextLeads);
+      }
+      if (nextReminders !== null) setReminders(nextReminders);
       setActivity((current) => [...current, ...newEvents]);
       setStorageError(null);
       setToast(message);
@@ -236,11 +265,27 @@ function App() {
       } catch {
         recoveryWarning = " Activity history could not be rolled back, so review browser storage before continuing.";
       }
+      if (nextReminders !== null) {
+        try {
+          restoreReminderStorageValue(previousReminderStorage);
+        } catch {
+          recoveryWarning += " Follow-up data could not be rolled back, so review browser storage before continuing.";
+        }
+      }
       setStorageError(
         `Your browser could not save this change. Check available storage and try again.${recoveryWarning}`,
       );
       return false;
     }
+  }
+
+  function commitLeads(
+    nextLeads: Lead[],
+    activityInputs: PipelineActivityInput[],
+    message: string,
+    nextReminders: Reminder[] | null = null,
+  ): boolean {
+    return commitChanges(nextLeads, nextReminders, activityInputs, message);
   }
 
   function activityForChange(previous: Lead | null, next: Lead): PipelineActivityInput[] {
@@ -373,10 +418,122 @@ function App() {
 
   function deleteLead(lead: Lead) {
     if (!window.confirm(`Delete ${lead.name} from ${lead.company}? This cannot be undone.`)) return;
+    const linkedReminders = reminders.filter((reminder) => reminder.leadId === lead.id);
+    const remainingReminders = reminders.filter((reminder) => reminder.leadId !== lead.id);
+    const removalEvents: PipelineActivityInput[] = [
+      { leadId: lead.id, type: "deleted", description: "Opportunity deleted" },
+      ...linkedReminders.map((reminder) => ({
+        leadId: lead.id,
+        type: "reminder_deleted" as const,
+        description: `Follow-up removed because its opportunity was deleted: ${reminder.title}`,
+        previousValue: reminder.title,
+      })),
+    ];
     commitLeads(
       leads.filter((item) => item.id !== lead.id),
-      [{ leadId: lead.id, type: "deleted", description: "Opportunity deleted" }],
+      removalEvents,
       "Lead deleted successfully",
+      remainingReminders,
+    );
+  }
+
+  function saveReminder(input: ReminderInput, existingReminder?: Reminder): boolean {
+    const currentReminder = existingReminder
+      ? reminders.find((item) => item.id === existingReminder.id)
+      : undefined;
+    if (existingReminder && !currentReminder) return false;
+    if (!leads.some((lead) => lead.id === input.leadId)) return false;
+    if (!input.title.trim() || input.title.trim().length > 120) return false;
+    if (!Number.isFinite(Date.parse(input.scheduledAt))) return false;
+    if (input.notes && input.notes.length > 1000) return false;
+
+    const now = new Date().toISOString();
+    const reminder: Reminder = currentReminder
+      ? {
+          ...currentReminder,
+          ...input,
+          title: input.title.trim(),
+          notes: input.notes?.trim() || undefined,
+          updatedAt: now,
+        }
+      : {
+          ...input,
+          id: crypto.randomUUID(),
+          title: input.title.trim(),
+          notes: input.notes?.trim() || undefined,
+          completed: false,
+          createdAt: now,
+          updatedAt: now,
+        };
+    if (
+      currentReminder &&
+      currentReminder.leadId === reminder.leadId &&
+      currentReminder.title === reminder.title &&
+      currentReminder.scheduledAt === reminder.scheduledAt &&
+      currentReminder.notes === reminder.notes
+    ) return true;
+
+    const activityEvent: PipelineActivityInput = currentReminder
+      ? {
+          leadId: reminder.leadId,
+          type: "reminder_edited",
+          description: `Follow-up updated: ${reminder.title}`,
+          previousValue: `${currentReminder.title} · ${formatReminderDateTime(currentReminder.scheduledAt)}`,
+          updatedValue: `${reminder.title} · ${formatReminderDateTime(reminder.scheduledAt)}`,
+        }
+      : {
+          leadId: reminder.leadId,
+          type: "reminder_created",
+          description: `Follow-up scheduled: ${reminder.title}`,
+          updatedValue: formatReminderDateTime(reminder.scheduledAt),
+        };
+    const nextReminders = currentReminder
+      ? reminders.map((item) => item.id === reminder.id ? reminder : item)
+      : [...reminders, reminder];
+    return commitChanges(
+      null,
+      nextReminders,
+      [activityEvent],
+      currentReminder ? "Follow-up updated successfully" : "Follow-up created successfully",
+    );
+  }
+
+  function toggleReminderCompletion(reminder: Reminder) {
+    const current = reminders.find((item) => item.id === reminder.id);
+    if (!current) return;
+    const now = new Date().toISOString();
+    const updated = { ...current, completed: !current.completed, updatedAt: now };
+    const event: PipelineActivityInput = {
+      leadId: current.leadId,
+      type: updated.completed ? "reminder_completed" : "reminder_reopened",
+      description: updated.completed
+        ? `Follow-up completed: ${current.title}`
+        : `Follow-up reopened: ${current.title}`,
+      previousValue: current.completed ? "Completed" : "Pending",
+      updatedValue: updated.completed ? "Completed" : "Pending",
+    };
+    commitChanges(
+      null,
+      reminders.map((item) => item.id === current.id ? updated : item),
+      [event],
+      updated.completed ? "Follow-up marked complete" : "Follow-up reopened",
+    );
+  }
+
+  function deleteReminder(reminder: Reminder) {
+    if (!window.confirm(`Delete the follow-up "${reminder.title}"? This cannot be undone.`)) return;
+    const current = reminders.find((item) => item.id === reminder.id);
+    if (!current) return;
+    commitChanges(
+      null,
+      reminders.filter((item) => item.id !== current.id),
+      [{
+        leadId: current.leadId,
+        type: "reminder_deleted",
+        description: `Follow-up deleted: ${current.title}`,
+        previousValue: current.title,
+      }],
+      "Follow-up deleted",
     );
   }
 
@@ -585,13 +742,18 @@ function App() {
           ) : (
             <SalesPipelinePage
               activity={activity}
+              currentTime={currentTime}
               formatCurrency={formatCurrency}
               formatDate={formatDate}
               leads={leads}
+              reminders={reminders}
               onAddLead={addLeadAtStage}
               onEditLead={(lead) => setModalLead(lead)}
               onMoveLead={moveLeadToStage}
+              onDeleteReminder={deleteReminder}
+              onSaveReminder={saveReminder}
               onSetProbability={setProbabilityOverride}
+              onToggleReminder={toggleReminderCompletion}
             />
           )}
         </div>
