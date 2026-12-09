@@ -23,16 +23,28 @@ import {
   X,
 } from "lucide-react";
 import LeadModal from "./components/LeadModal";
+import LostDealModal from "./components/LostDealModal";
 import CustomerDetails from "./components/CustomerDetails";
 import SalesPipelinePage from "./components/SalesPipelinePage";
 import { deriveCustomers } from "./customers";
-import { loadLeads, saveLeads } from "./storage";
+import {
+  getPipelineActivityStorageValue,
+  loadLeads,
+  loadPipelineActivity,
+  restorePipelineActivityStorageValue,
+  saveLeads,
+  savePipelineActivity,
+} from "./storage";
+import { effectiveProbability } from "./salesIntelligence";
 import {
   leadStatuses,
   type Customer,
   type Lead,
   type LeadInput,
   type LeadStatus,
+  type LostDealReason,
+  type PipelineActivity,
+  type PipelineActivityInput,
 } from "./types";
 
 type Page = "Dashboard" | "Leads" | "Customers" | "Sales Pipeline";
@@ -41,6 +53,7 @@ type CustomerSort = "newest" | "oldest" | "value-high" | "value-low" | "name-asc
 type CustomerDateFilter = "Any time" | "Past 30 days" | "Past 90 days";
 
 const initialState = loadLeads();
+const initialActivityState = loadPipelineActivity();
 
 const navigation = [
   { label: "Dashboard", icon: LayoutDashboard, implemented: true },
@@ -90,7 +103,10 @@ function initials(name: string): string {
 
 function App() {
   const [leads, setLeads] = useState<Lead[]>(initialState.leads);
-  const [storageError, setStorageError] = useState(initialState.error);
+  const [activity, setActivity] = useState<PipelineActivity[]>(initialActivityState.events);
+  const [storageError, setStorageError] = useState(
+    initialState.error ?? initialActivityState.error,
+  );
   const [page, setPage] = useState<Page>("Dashboard");
   const [search, setSearch] = useState("");
   const [statusFilter, setStatusFilter] = useState<StatusFilter>("All statuses");
@@ -103,6 +119,7 @@ function App() {
   const [modalInitialStatus, setModalInitialStatus] = useState<LeadStatus>("New");
   const [menuOpen, setMenuOpen] = useState(false);
   const [toast, setToast] = useState("");
+  const [pendingLostLeadId, setPendingLostLeadId] = useState<string | null>(null);
 
   const filteredLeads = useMemo(() => {
     const query = search.trim().toLowerCase();
@@ -190,55 +207,241 @@ function App() {
   );
   const maxStatusCount = Math.max(1, ...statusCounts.map((item) => item.count));
 
-  function commitLeads(nextLeads: Lead[], message: string): boolean {
+  function commitLeads(
+    nextLeads: Lead[],
+    activityInputs: PipelineActivityInput[],
+    message: string,
+  ): boolean {
+    const timestamp = new Date().toISOString();
+    const newEvents = activityInputs.map((input) => ({
+      ...input,
+      id: crypto.randomUUID(),
+      timestamp,
+    }));
+    let previousActivityStorage: string | null = null;
     try {
+      previousActivityStorage = getPipelineActivityStorageValue();
+      savePipelineActivity([...activity, ...newEvents]);
       saveLeads(nextLeads);
       setLeads(nextLeads);
+      setActivity((current) => [...current, ...newEvents]);
       setStorageError(null);
       setToast(message);
       window.setTimeout(() => setToast(""), 2800);
       return true;
     } catch {
-      setStorageError("Your browser could not save this change. Check your storage settings and try again.");
+      let recoveryWarning = "";
+      try {
+        restorePipelineActivityStorageValue(previousActivityStorage);
+      } catch {
+        recoveryWarning = " Activity history could not be rolled back, so review browser storage before continuing.";
+      }
+      setStorageError(
+        `Your browser could not save this change. Check available storage and try again.${recoveryWarning}`,
+      );
       return false;
     }
   }
 
+  function activityForChange(previous: Lead | null, next: Lead): PipelineActivityInput[] {
+    const events: PipelineActivityInput[] = [];
+    if (!previous) {
+      events.push({
+        leadId: next.id,
+        type: "created",
+        description: `Opportunity created in ${next.status}`,
+        updatedValue: next.status,
+      });
+    } else {
+      if (previous.status !== next.status) {
+        events.push({
+          leadId: next.id,
+          type: "stage_changed",
+          description: `Stage changed from ${previous.status} to ${next.status}`,
+          previousValue: previous.status,
+          updatedValue: next.status,
+        });
+      }
+      if (previous.value !== next.value) {
+        events.push({
+          leadId: next.id,
+          type: "value_changed",
+          description: `Deal value changed from ${formatCurrency(previous.value)} to ${formatCurrency(next.value)}`,
+          previousValue: previous.value,
+          updatedValue: next.value,
+        });
+      }
+      if (
+        previous.probabilityOverride !== next.probabilityOverride ||
+        effectiveProbability(previous) !== effectiveProbability(next)
+      ) {
+        events.push({
+          leadId: next.id,
+          type: "probability_changed",
+          description: next.probabilityOverride === undefined
+            ? `Probability reset to the ${next.status} stage default (${effectiveProbability(next)}%)`
+            : `Win probability set to ${effectiveProbability(next)}%`,
+          previousValue: effectiveProbability(previous),
+          updatedValue: effectiveProbability(next),
+        });
+      }
+      if (["name", "company", "email", "phone", "source"].some((key) =>
+        previous[key as keyof Lead] !== next[key as keyof Lead],
+      )) {
+        events.push({
+          leadId: next.id,
+          type: "edited",
+          description: "Opportunity details updated",
+        });
+      }
+      if (
+        next.status === "Lost" &&
+        (previous.status !== "Lost" ||
+          previous.lossReason !== next.lossReason ||
+          previous.lossNotes !== next.lossNotes)
+      ) {
+        events.push({
+          leadId: next.id,
+          type: "lost_reason_recorded",
+          description: next.lossReason
+            ? `Lost reason recorded: ${next.lossReason}${next.lossNotes ? ` — ${next.lossNotes}` : ""}`
+            : "Lost reason not recorded",
+          previousValue: previous.lossReason ?? "Not recorded",
+          updatedValue: next.lossReason ?? "Not recorded",
+        });
+      }
+    }
+    return events;
+  }
+
   function saveLead(input: LeadInput): boolean {
     const now = new Date().toISOString();
-    let saved: boolean;
+    if (input.value < 0 || !Number.isFinite(input.value)) return false;
+    if (input.probabilityOverride !== undefined &&
+      (!Number.isInteger(input.probabilityOverride) || input.probabilityOverride < 0 || input.probabilityOverride > 100)) {
+      return false;
+    }
+    const isLegacyLostWithoutReason = modalLead?.status === "Lost" &&
+      !modalLead.lossReason && input.status === "Lost" && !input.lossReason;
+    if (
+      input.status === "Lost" &&
+      !isLegacyLostWithoutReason &&
+      (!input.lossReason || !["Price or budget", "Competitor selected", "Customer not interested", "Requirements mismatch", "No response", "Timing", "Other"].includes(input.lossReason) ||
+        (input.lossReason === "Other" && !input.lossNotes?.trim()))
+    ) return false;
+    const normalizedInput: LeadInput = {
+      ...input,
+      probabilityOverride: input.status === "Won" || input.status === "Lost"
+        ? undefined
+        : input.probabilityOverride,
+      lossReason: input.status === "Lost" ? input.lossReason : undefined,
+      lossNotes: input.status === "Lost" ? input.lossNotes?.trim() || undefined : undefined,
+    };
+
     if (modalLead) {
-      const updated = leads.map((lead) =>
-        lead.id === modalLead.id ? { ...lead, ...input, updatedAt: now } : lead,
+      const current = leads.find((lead) => lead.id === modalLead.id);
+      if (!current) return false;
+      const updatedLead: Lead = { ...current, ...normalizedInput, updatedAt: now };
+      const saved = commitLeads(
+        leads.map((lead) => lead.id === modalLead.id ? updatedLead : lead),
+        activityForChange(current, updatedLead),
+        "Lead updated successfully",
       );
-      saved = commitLeads(updated, "Lead updated successfully");
-    } else {
-      const created: Lead = {
-        ...input,
+      if (saved) setModalLead(undefined);
+      return saved;
+    }
+
+    const created: Lead = {
+        ...normalizedInput,
         id: crypto.randomUUID(),
         createdAt: now,
         updatedAt: now,
       };
-      saved = commitLeads([created, ...leads], "Lead added successfully");
+    const createdEvents = activityForChange(null, created);
+    if (created.status === "Lost" && created.lossReason) {
+      createdEvents.push({
+        leadId: created.id,
+        type: "lost_reason_recorded",
+        description: `Lost reason recorded: ${created.lossReason}${created.lossNotes ? ` — ${created.lossNotes}` : ""}`,
+        updatedValue: created.lossReason,
+      });
     }
+    const saved = commitLeads([created, ...leads], createdEvents, "Lead added successfully");
     if (saved) setModalLead(undefined);
     return saved;
   }
 
   function deleteLead(lead: Lead) {
     if (!window.confirm(`Delete ${lead.name} from ${lead.company}? This cannot be undone.`)) return;
-    commitLeads(leads.filter((item) => item.id !== lead.id), "Lead deleted successfully");
+    commitLeads(
+      leads.filter((item) => item.id !== lead.id),
+      [{ leadId: lead.id, type: "deleted", description: "Opportunity deleted" }],
+      "Lead deleted successfully",
+    );
+  }
+
+  function applyStageChange(
+    leadId: string,
+    stage: LeadStatus,
+    loss?: { reason: LostDealReason; notes: string },
+  ) {
+    if (!leadStatuses.includes(stage)) return;
+    const currentLead = leads.find((lead) => lead.id === leadId);
+    if (!currentLead || currentLead.status === stage) return;
+
+    const updatedAt = new Date().toISOString();
+    const nextLead: Lead = {
+      ...currentLead,
+      status: stage,
+      updatedAt,
+      probabilityOverride: stage === "Won" || stage === "Lost"
+        ? undefined
+        : currentLead.status === "Won" || currentLead.status === "Lost"
+          ? undefined
+          : currentLead.probabilityOverride,
+      lossReason: stage === "Lost" ? loss?.reason : undefined,
+      lossNotes: stage === "Lost" ? loss?.notes || undefined : undefined,
+    };
+    const events = activityForChange(currentLead, nextLead);
+    commitLeads(
+      leads.map((lead) => lead.id === leadId ? nextLead : lead),
+      events,
+      `${currentLead.name} moved to ${stage}`,
+    );
   }
 
   function moveLeadToStage(leadId: string, stage: LeadStatus) {
     if (!leadStatuses.includes(stage)) return;
     const currentLead = leads.find((lead) => lead.id === leadId);
     if (!currentLead || currentLead.status === stage) return;
+    if (stage === "Lost") {
+      setPendingLostLeadId(leadId);
+      return;
+    }
+    applyStageChange(leadId, stage);
+  }
 
-    const updatedAt = new Date().toISOString();
+  function setProbabilityOverride(leadId: string, probability: number | undefined) {
+    const current = leads.find((lead) => lead.id === leadId);
+    if (!current || current.status === "Won" || current.status === "Lost") return;
+    if (probability !== undefined &&
+      (!Number.isInteger(probability) || probability < 0 || probability > 100)) return;
+    if (current.probabilityOverride === probability) return;
+    const updated: Lead = { ...current, probabilityOverride: probability, updatedAt: new Date().toISOString() };
+    const effective = effectiveProbability(updated);
+    const event: PipelineActivityInput = {
+      leadId,
+      type: "probability_changed",
+      description: probability === undefined
+        ? `Probability reset to the ${current.status} stage default (${effective}%)`
+        : `Win probability set to ${effective}%`,
+      previousValue: effectiveProbability(current),
+      updatedValue: effective,
+    };
     commitLeads(
-      leads.map((lead) => lead.id === leadId ? { ...lead, status: stage, updatedAt } : lead),
-      `${currentLead.name} moved to ${stage}`,
+      leads.map((lead) => lead.id === leadId ? updated : lead),
+      [event],
+      `${current.name}'s probability updated`,
     );
   }
 
@@ -381,12 +584,14 @@ function App() {
             />
           ) : (
             <SalesPipelinePage
+              activity={activity}
               formatCurrency={formatCurrency}
               formatDate={formatDate}
               leads={leads}
               onAddLead={addLeadAtStage}
               onEditLead={(lead) => setModalLead(lead)}
               onMoveLead={moveLeadToStage}
+              onSetProbability={setProbabilityOverride}
             />
           )}
         </div>
@@ -398,6 +603,16 @@ function App() {
           lead={modalLead}
           onClose={() => setModalLead(undefined)}
           onSave={saveLead}
+        />
+      )}
+      {pendingLostLeadId && (
+        <LostDealModal
+          onCancel={() => setPendingLostLeadId(null)}
+          onConfirm={(reason, notes) => {
+            applyStageChange(pendingLostLeadId, "Lost", { reason, notes });
+            setPendingLostLeadId(null);
+          }}
+          opportunityName={leads.find((lead) => lead.id === pendingLostLeadId)?.name ?? "This opportunity"}
         />
       )}
       {selectedCustomer && (

@@ -1,6 +1,7 @@
-import type { Lead } from "./types";
+import type { Lead, PipelineActivity } from "./types";
 
 const STORAGE_KEY = "nexuscrm.leads.v1";
+const ACTIVITY_STORAGE_KEY = "nexuscrm.pipeline-activity.v1";
 
 export const sampleLeads: Lead[] = [
   {
@@ -142,4 +143,47 @@ export function loadLeads(): { leads: Lead[]; error: string | null } {
 
 export function saveLeads(leads: Lead[]): void {
   localStorage.setItem(STORAGE_KEY, JSON.stringify(leads));
+}
+
+function isPipelineActivity(value: unknown): value is PipelineActivity {
+  if (typeof value !== "object" || value === null) return false;
+  const event = value as Record<string, unknown>;
+  return (
+    typeof event.id === "string" &&
+    typeof event.leadId === "string" &&
+    typeof event.type === "string" &&
+    typeof event.timestamp === "string" &&
+    typeof event.description === "string"
+  );
+}
+
+export function loadPipelineActivity(): { events: PipelineActivity[]; error: string | null } {
+  try {
+    const saved = localStorage.getItem(ACTIVITY_STORAGE_KEY);
+    if (saved === null) return { events: [], error: null };
+    const parsed: unknown = JSON.parse(saved);
+    if (!Array.isArray(parsed) || !parsed.every(isPipelineActivity)) {
+      return { events: [], error: "Saved pipeline activity could not be read. New activity will still be recorded." };
+    }
+    return { events: parsed, error: null };
+  } catch {
+    return { events: [], error: "Saved pipeline activity could not be read. New activity will still be recorded." };
+  }
+}
+
+export function savePipelineActivity(events: PipelineActivity[]): void {
+  const uniqueEvents = [...new Map(events.map((event) => [event.id, event])).values()];
+  localStorage.setItem(ACTIVITY_STORAGE_KEY, JSON.stringify(uniqueEvents));
+}
+
+export function restorePipelineActivityStorageValue(value: string | null): void {
+  if (value === null) {
+    localStorage.removeItem(ACTIVITY_STORAGE_KEY);
+  } else {
+    localStorage.setItem(ACTIVITY_STORAGE_KEY, value);
+  }
+}
+
+export function getPipelineActivityStorageValue(): string | null {
+  return localStorage.getItem(ACTIVITY_STORAGE_KEY);
 }

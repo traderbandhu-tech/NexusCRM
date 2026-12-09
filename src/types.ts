@@ -10,6 +10,18 @@ export const leadStatuses = [
 
 export type LeadStatus = (typeof leadStatuses)[number];
 
+export const lostDealReasons = [
+  "Price or budget",
+  "Competitor selected",
+  "Customer not interested",
+  "Requirements mismatch",
+  "No response",
+  "Timing",
+  "Other",
+] as const;
+
+export type LostDealReason = (typeof lostDealReasons)[number];
+
 export interface Lead {
   id: string;
   name: string;
@@ -21,7 +33,31 @@ export interface Lead {
   value: number;
   createdAt: string;
   updatedAt: string;
+  probabilityOverride?: number;
+  lossReason?: LostDealReason;
+  lossNotes?: string;
 }
+
+export type PipelineActivityType =
+  | "created"
+  | "stage_changed"
+  | "edited"
+  | "value_changed"
+  | "probability_changed"
+  | "lost_reason_recorded"
+  | "deleted";
+
+export interface PipelineActivity {
+  id: string;
+  leadId: string;
+  type: PipelineActivityType;
+  timestamp: string;
+  description: string;
+  previousValue?: string | number;
+  updatedValue?: string | number;
+}
+
+export type PipelineActivityInput = Omit<PipelineActivity, "id" | "timestamp">;
 
 export interface Customer {
   id: string;

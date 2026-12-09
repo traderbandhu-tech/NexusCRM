@@ -10,11 +10,18 @@ import {
   Phone,
   Plus,
   Search,
+  RotateCcw,
   X,
 } from "lucide-react";
-import { leadStatuses, type Lead, type LeadStatus } from "../types";
+import { calculateSalesAnalytics, effectiveProbability, stageProbabilityDefaults } from "../salesIntelligence";
+import {
+  leadStatuses,
+  type Lead,
+  type LeadStatus,
+  type PipelineActivity,
+} from "../types";
 
-type PipelineView = "board" | "list";
+type PipelineView = "board" | "list" | "insights";
 type StageFilter = "All stages" | LeadStatus;
 
 interface SalesPipelinePageProps {
@@ -22,6 +29,8 @@ interface SalesPipelinePageProps {
   onAddLead: (stage: LeadStatus) => void;
   onEditLead: (lead: Lead) => void;
   onMoveLead: (leadId: string, stage: LeadStatus) => void;
+  onSetProbability: (leadId: string, probability: number | undefined) => void;
+  activity: PipelineActivity[];
   formatCurrency: (value: number) => string;
   formatDate: (value: string) => string;
 }
@@ -46,7 +55,11 @@ const stageClass: Record<LeadStatus, string> = {
 function loadViewPreference(): ViewPreference {
   try {
     return {
-      view: localStorage.getItem(VIEW_STORAGE_KEY) === "list" ? "list" : "board",
+      view: localStorage.getItem(VIEW_STORAGE_KEY) === "list"
+        ? "list"
+        : localStorage.getItem(VIEW_STORAGE_KEY) === "insights"
+          ? "insights"
+          : "board",
       error: null,
     };
   } catch {
@@ -68,6 +81,8 @@ export default function SalesPipelinePage({
   onAddLead,
   onEditLead,
   onMoveLead,
+  onSetProbability,
+  activity,
   formatCurrency,
   formatDate,
 }: SalesPipelinePageProps) {
@@ -141,6 +156,14 @@ export default function SalesPipelinePage({
       total: stageLeads.reduce((total, lead) => total + lead.value, 0),
     };
   });
+  const analytics = useMemo(() => calculateSalesAnalytics(filteredLeads), [filteredLeads]);
+  const visibleActivity = useMemo(() => {
+    const visibleIds = new Set(filteredLeads.map((lead) => lead.id));
+    return activity
+      .filter((event) => !filtersActive || visibleIds.has(event.leadId))
+      .sort((a, b) => b.timestamp.localeCompare(a.timestamp))
+      .slice(0, 6);
+  }, [activity, filteredLeads, filtersActive]);
 
   function changeView(nextView: PipelineView) {
     setViewPreference({ view: nextView, error: null });
@@ -206,6 +229,14 @@ export default function SalesPipelinePage({
               type="button"
             >
               <List size={15} /> List
+            </button>
+            <button
+              aria-pressed={viewPreference.view === "insights"}
+              className={viewPreference.view === "insights" ? "pipeline-view-active" : ""}
+              onClick={() => changeView("insights")}
+              type="button"
+            >
+              <CircleDollarSign size={15} /> Insights
             </button>
           </div>
           <button className="button button-primary heading-button" onClick={() => onAddLead("New")} type="button">
@@ -313,7 +344,15 @@ export default function SalesPipelinePage({
         </div>
       </section>
 
-      {viewPreference.view === "board" ? (
+      {viewPreference.view === "insights" ? (
+        <PipelineInsights
+          activity={visibleActivity}
+          analytics={analytics}
+          filtered={filtersActive}
+          formatCurrency={formatCurrency}
+          leads={filteredLeads}
+        />
+      ) : viewPreference.view === "board" ? (
         <div aria-label="Sales stages" className="pipeline-board">
           {leadStatuses.map((stage) => {
             const stageLeads = filteredLeads
@@ -423,6 +462,7 @@ export default function SalesPipelinePage({
 
       {selectedLead && (
         <OpportunityDetails
+          activity={activity.filter((event) => event.leadId === selectedLead.id)}
           formatCurrency={formatCurrency}
           formatDate={formatDate}
           lead={selectedLead}
@@ -432,6 +472,7 @@ export default function SalesPipelinePage({
             onEditLead(selectedLead);
           }}
           onMove={handleStageChange}
+          onSetProbability={onSetProbability}
         />
       )}
     </>
@@ -551,21 +592,28 @@ function PipelineList({ leads, formatCurrency, formatDate, onMove, onOpen, onEdi
 
 interface OpportunityDetailsProps {
   lead: Lead;
+  activity: PipelineActivity[];
   formatCurrency: (value: number) => string;
   formatDate: (value: string) => string;
   onClose: () => void;
   onEdit: () => void;
   onMove: (leadId: string, stage: string) => void;
+  onSetProbability: (leadId: string, probability: number | undefined) => void;
 }
 
 function OpportunityDetails({
   lead,
+  activity,
   formatCurrency,
   formatDate,
   onClose,
   onEdit,
   onMove,
+  onSetProbability,
 }: OpportunityDetailsProps) {
+  const isOpen = lead.status !== "Won" && lead.status !== "Lost";
+  const history = [...activity].sort((a, b) => b.timestamp.localeCompare(a.timestamp));
+
   return (
     <div
       className="pipeline-detail-backdrop"
@@ -592,8 +640,48 @@ function OpportunityDetails({
         <div className="pipeline-detail-value">
           <span>Deal value</span>
           <strong>{formatCurrency(lead.value)}</strong>
-          <small>Source: {lead.source}</small>
+          <small>Source: {lead.source} · Effective win probability: {effectiveProbability(lead)}%</small>
         </div>
+
+        {isOpen && (
+          <section aria-label="Opportunity win probability" className="pipeline-probability-control">
+            <label className="field">
+              <span>Win probability</span>
+              <div className="probability-input">
+                <input
+                  aria-label={`Win probability for ${lead.name}`}
+                  max="100"
+                  min="0"
+                  onChange={(event) => {
+                    if (event.target.value === "") return;
+                    const value = Number(event.target.value);
+                    if (Number.isInteger(value) && value >= 0 && value <= 100) {
+                      onSetProbability(lead.id, value);
+                    }
+                  }}
+                  step="1"
+                  type="number"
+                  value={lead.probabilityOverride ?? stageProbabilityDefaults[lead.status]}
+                />
+                <span>%</span>
+              </div>
+              <small>
+                {lead.probabilityOverride === undefined
+                  ? `Using ${lead.status} stage default`
+                  : "Custom override"}
+              </small>
+            </label>
+            {lead.probabilityOverride !== undefined && (
+              <button
+                className="text-button probability-reset"
+                onClick={() => onSetProbability(lead.id, undefined)}
+                type="button"
+              >
+                <RotateCcw size={13} /> Reset to stage default
+              </button>
+            )}
+          </section>
+        )}
 
         <section className="pipeline-detail-section" aria-label="Opportunity contact details">
           <h3>Contact information</h3>
@@ -608,6 +696,14 @@ function OpportunityDetails({
           <div><Clock3 size={15} /><span>Updated {formatDate(lead.updatedAt)}</span></div>
         </section>
 
+        {lead.status === "Lost" && (
+          <section aria-label="Lost opportunity reason" className="pipeline-detail-section">
+            <h3>Lost deal reason</h3>
+            <p className="pipeline-loss-reason">{lead.lossReason ?? "Not recorded"}</p>
+            {lead.lossNotes && <p className="pipeline-loss-notes">{lead.lossNotes}</p>}
+          </section>
+        )}
+
         <label className="pipeline-detail-stage">
           <span>Sales stage</span>
           <select aria-label={`Change stage for ${lead.name}`} onChange={(event) => onMove(lead.id, event.target.value)} value={lead.status}>
@@ -619,7 +715,175 @@ function OpportunityDetails({
           <button className="button button-secondary" onClick={onClose} type="button">Close</button>
           <button className="button button-primary" onClick={onEdit} type="button">Edit opportunity</button>
         </div>
+
+        <section aria-label="Opportunity activity history" className="pipeline-activity-history">
+          <h3>Activity history</h3>
+          {history.length ? (
+            <ol>
+              {history.map((event) => (
+                <li key={event.id}>
+                  <span>{event.description}</span>
+                  <time dateTime={event.timestamp}>{formatActivityTime(event.timestamp)}</time>
+                </li>
+              ))}
+            </ol>
+          ) : (
+            <p>No activity recorded since pipeline history was enabled.</p>
+          )}
+        </section>
       </aside>
     </div>
   );
+}
+
+interface PipelineInsightsProps {
+  analytics: ReturnType<typeof calculateSalesAnalytics>;
+  leads: Lead[];
+  activity: PipelineActivity[];
+  filtered: boolean;
+  formatCurrency: (value: number) => string;
+}
+
+function PipelineInsights({
+  analytics,
+  leads,
+  activity,
+  filtered,
+  formatCurrency,
+}: PipelineInsightsProps) {
+  const maxStageCount = Math.max(1, ...analytics.stageCounts.map((item) => item.count));
+  const stageForecast = leadStatuses
+    .filter((stage) => stage !== "Won" && stage !== "Lost")
+    .map((stage) => {
+      const stageLeads = leads.filter((lead) => lead.status === stage);
+      return {
+        stage,
+        value: stageLeads.reduce(
+          (sum, lead) => sum + lead.value * effectiveProbability(lead) / 100,
+          0,
+        ),
+      };
+    });
+  const metrics = [
+    { label: "Total opportunities", value: String(analytics.total), note: "Current records" },
+    { label: "Open opportunities", value: String(analytics.open), note: formatCurrency(analytics.openValue) },
+    { label: "Active deals", value: String(analytics.active), note: "Qualified · Proposal · Negotiation" },
+    { label: "Won opportunities", value: String(analytics.won), note: formatCurrency(analytics.wonValue) },
+    { label: "Lost opportunities", value: String(analytics.lost), note: formatCurrency(analytics.lostValue) },
+    { label: "Open pipeline value", value: formatCurrency(analytics.openValue), note: "Excludes Won and Lost" },
+    { label: "Completed sales value", value: formatCurrency(analytics.wonValue), note: "Won deals only" },
+    { label: "Closed-deal win rate", value: analytics.winRate === null ? "N/A" : `${analytics.winRate.toFixed(1)}%`, note: "Won ÷ (Won + Lost)" },
+    { label: "Average won deal", value: analytics.averageWonValue === null ? "N/A" : formatCurrency(analytics.averageWonValue), note: "Won sales ÷ Won count" },
+    { label: "Weighted sales forecast", value: formatCurrency(analytics.weightedForecast), note: "Open value × effective probability", emphasis: true },
+  ];
+
+  return (
+    <div className="pipeline-insights">
+      <div className={`pipeline-snapshot-label${filtered ? " is-filtered" : ""}`}>
+        {filtered ? "Filtered current snapshot · reflects active Pipeline filters" : "Current snapshot · no historical trends are inferred"}
+      </div>
+      <section aria-label="Sales analytics metrics" className="pipeline-insight-metrics">
+        {metrics.map((metric) => (
+          <article className={`pipeline-insight-card${metric.emphasis ? " pipeline-insight-card-highlight" : ""}`} key={metric.label}>
+            <span>{metric.label}</span>
+            <strong>{metric.value}</strong>
+            <small>{metric.note}</small>
+          </article>
+        ))}
+      </section>
+
+      <div className="pipeline-insight-charts">
+        <section aria-label="Current stage distribution" className="panel pipeline-insight-panel">
+          <div className="panel-heading">
+            <div><h2>Current stage distribution</h2><p>Opportunity count by current stage</p></div>
+          </div>
+          {analytics.total ? (
+            <div className="insight-stage-bars">
+              {analytics.stageCounts.map(({ stage, count, value }) => (
+                <div className="insight-stage-row" key={stage}>
+                  <span><span className={`pipeline-stage-dot ${stageClass[stage]}`} />{stage}</span>
+                  <div className="insight-bar-track" aria-label={`${count} opportunities`}>
+                    <span className={`insight-bar-fill ${stageClass[stage]}`} style={{ width: `${count === 0 ? 0 : Math.max(4, count / maxStageCount * 100)}%` }} />
+                  </div>
+                  <strong>{count}</strong>
+                  <small>{formatCurrency(value)}</small>
+                </div>
+              ))}
+            </div>
+          ) : (
+            <div className="pipeline-insight-empty">No opportunities match the active filters.</div>
+          )}
+        </section>
+
+        <section aria-label="Weighted forecast by open stage" className="panel pipeline-insight-panel">
+          <div className="panel-heading">
+            <div><h2>Weighted forecast by stage</h2><p>Open deals only · overrides apply · Won and Lost excluded</p></div>
+          </div>
+          {analytics.open ? (
+            <div className="insight-forecast-list">
+              {stageForecast.map(({ stage, value }) => (
+                <div className="insight-forecast-row" key={stage}>
+                  <span><span className={`pipeline-stage-dot ${stageClass[stage]}`} />{stage}</span>
+                  <span>{stageProbabilityDefaults[stage]}% default · {formatCurrency(value)}</span>
+                </div>
+              ))}
+              <div className="insight-forecast-total"><strong>Weighted forecast</strong><strong>{formatCurrency(analytics.weightedForecast)}</strong></div>
+            </div>
+          ) : (
+            <div className="pipeline-insight-empty">No open opportunities to include in a future forecast.</div>
+          )}
+        </section>
+
+        <section aria-label="Lost deal reason distribution" className="panel pipeline-insight-panel">
+          <div className="panel-heading">
+            <div><h2>Lost deal reasons</h2><p>Current Lost opportunities only</p></div>
+          </div>
+          {analytics.lostReasons.length ? (
+            <div className="insight-reason-list">
+              {analytics.lostReasons.map(({ reason, count, value }) => (
+                <div className="insight-reason-row" key={reason}>
+                  <span>{reason}</span><strong>{count}</strong><small>{formatCurrency(value)}</small>
+                </div>
+              ))}
+            </div>
+          ) : (
+            <div className="pipeline-insight-empty">No Lost opportunities in this snapshot.</div>
+          )}
+        </section>
+
+        <section aria-label="Recent pipeline activity" className="panel pipeline-insight-panel">
+          <div className="panel-heading">
+            <div><h2>Recent pipeline activity</h2><p>Recorded changes · newest first</p></div>
+          </div>
+          {activity.length ? (
+            <ol className="insight-activity-list">
+              {activity.map((event) => {
+                const lead = leads.find((item) => item.id === event.leadId);
+                return (
+                  <li key={event.id}>
+                    <span className="insight-activity-dot" />
+                    <div><strong>{lead?.name ?? (event.type === "deleted" ? "Deleted opportunity" : "Opportunity")}</strong><p>{event.description}</p><time dateTime={event.timestamp}>{formatActivityTime(event.timestamp)}</time></div>
+                  </li>
+                );
+              })}
+            </ol>
+          ) : (
+            <div className="pipeline-insight-empty">No pipeline activity recorded yet.</div>
+          )}
+        </section>
+      </div>
+    </div>
+  );
+}
+
+function formatActivityTime(timestamp: string): string {
+  const date = new Date(timestamp);
+  if (Number.isNaN(date.getTime())) return "Unknown date";
+  return new Intl.DateTimeFormat("en-IN", {
+    day: "numeric",
+    month: "short",
+    year: "numeric",
+    hour: "numeric",
+    minute: "2-digit",
+  }).format(date);
 }

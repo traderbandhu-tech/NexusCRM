@@ -1,6 +1,12 @@
 import { useEffect, useState, type FormEvent } from "react";
 import { X } from "lucide-react";
-import { leadStatuses, type Lead, type LeadInput, type LeadStatus } from "../types";
+import {
+  leadStatuses,
+  lostDealReasons,
+  type Lead,
+  type LeadInput,
+  type LeadStatus,
+} from "../types";
 
 interface LeadModalProps {
   lead: Lead | null;
@@ -40,9 +46,32 @@ export default function LeadModal({ lead, initialStatus = "New", onClose, onSave
 
   function submit(event: FormEvent<HTMLFormElement>) {
     event.preventDefault();
+    const mayKeepLegacyMissingReason =
+      lead?.status === "Lost" && !lead.lossReason && !form.lossReason;
+    if (form.status === "Lost" &&
+      ((!form.lossReason && !mayKeepLegacyMissingReason) ||
+        (form.lossReason === "Other" && !form.lossNotes?.trim()))) {
+      setSaveError(form.lossReason === "Other"
+        ? "Add a note when the loss reason is Other."
+        : "Choose a reason before saving a Lost opportunity.");
+      return;
+    }
+    if (form.probabilityOverride !== undefined &&
+      (!Number.isInteger(form.probabilityOverride) || form.probabilityOverride < 0 || form.probabilityOverride > 100)) {
+      setSaveError("Probability must be a whole number between 0 and 100.");
+      return;
+    }
+    if (!Number.isFinite(form.value) || form.value < 0) {
+      setSaveError("Deal value must be zero or more.");
+      return;
+    }
     const saved = onSave({ ...form, name: form.name.trim(), company: form.company.trim() });
     setSaveError(saved ? null : "Your browser couldn't save this lead. Check your available storage and try again.");
   }
+
+  const mayKeepLegacyMissingReason =
+    lead?.status === "Lost" && !lead.lossReason && !form.lossReason;
+  const lostReasonRequired = form.status === "Lost" && !mayKeepLegacyMissingReason;
 
   return (
     <div className="modal-backdrop" onMouseDown={(event) => {
@@ -152,6 +181,63 @@ export default function LeadModal({ lead, initialStatus = "New", onClose, onSave
                 />
               </div>
             </label>
+            {form.status !== "Won" && form.status !== "Lost" && (
+              <label className="field field-full">
+                <span>Win probability <span className="field-hint">(optional override, 0–100%)</span></span>
+                <div className="probability-input">
+                  <input
+                    aria-label="Win probability override"
+                    max="100"
+                    min="0"
+                    onChange={(event) => updateField(
+                      "probabilityOverride",
+                      event.target.value === "" ? undefined : Number(event.target.value),
+                    )}
+                    placeholder="Use stage default"
+                    step="1"
+                    type="number"
+                    value={form.probabilityOverride ?? ""}
+                  />
+                  <span>%</span>
+                  {form.probabilityOverride !== undefined && (
+                    <button
+                      className="text-button"
+                      onClick={() => updateField("probabilityOverride", undefined)}
+                      type="button"
+                    >
+                      Reset to stage default
+                    </button>
+                  )}
+                </div>
+              </label>
+            )}
+            {form.status === "Lost" && (
+              <>
+                <label className="field">
+                  <span>Lost reason {lostReasonRequired && <span className="required">*</span>}</span>
+                  <select
+                    onChange={(event) => updateField(
+                      "lossReason",
+                      event.target.value ? event.target.value as LeadInput["lossReason"] : undefined,
+                    )}
+                    required={lostReasonRequired}
+                    value={form.lossReason ?? ""}
+                  >
+                    <option value="">Choose a reason</option>
+                    {lostDealReasons.map((reason) => <option key={reason}>{reason}</option>)}
+                  </select>
+                </label>
+                <label className="field">
+                  <span>Notes {form.lossReason === "Other" && <span className="required">*</span>}</span>
+                  <input
+                    maxLength={500}
+                    onChange={(event) => updateField("lossNotes", event.target.value)}
+                    required={form.lossReason === "Other"}
+                    value={form.lossNotes ?? ""}
+                  />
+                </label>
+              </>
+            )}
           </div>
           {saveError && <p className="form-error" role="alert">{saveError}</p>}
           <div className="modal-actions">
